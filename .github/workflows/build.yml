@@ -237,6 +237,7 @@ jobs:
           cd openwrt
           missing=0
           for sym in \
+            CONFIG_PACKAGE_kmod-batman=adv \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
             CONFIG_PACKAGE_kmod-qca-nss-drv-qdisc \
             CONFIG_PACKAGE_kmod-qca-nss-ecm \
