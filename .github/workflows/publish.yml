@@ -49,3 +49,4 @@ jobs:
             build-*-apk-packages.tar.gz.sha256
           if-no-files-found: error
           retention-days: 90
+#this is the updated release workflow
