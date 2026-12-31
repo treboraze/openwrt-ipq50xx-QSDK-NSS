@@ -60,7 +60,9 @@ jobs:
     # Only the release step needs this, and without it GITHUB_TOKEN is
     # read-only by default and action-gh-release fails with 403.
     permissions:
-      contents: write
+      contents: read
+      pages: write
+      id-token: write
 
     steps:
       - name: Checkout this project
