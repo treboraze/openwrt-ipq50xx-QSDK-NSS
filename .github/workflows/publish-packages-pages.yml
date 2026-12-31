@@ -53,7 +53,7 @@ jobs:
 
       - name: Clone OpenWrt 25.12.7 baseline
         run: |
-          git clone --depth 1 --branch v25.12.7 https://github.com openwrt-src
+          git clone --depth 1 --branch v25.12.7 https://github.com/openwrt/openwrt.git openwrt-src
 
       - name: Apply repository setup
         env:
