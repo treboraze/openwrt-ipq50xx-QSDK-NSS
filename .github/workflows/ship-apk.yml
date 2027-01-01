@@ -1,38 +1,40 @@
-name: Ship APK artifacts
+name: Ship APK packages (compile, merge release, sign, index, publish)
 
 on:
   workflow_dispatch:
     inputs:
-      config_profile:
-        description: "Seed config under config/ (h3c_magic or cmcc_pz-l8)"
-        required: true
-        default: "h3c_magic"
-        type: choice
-        options:
-          - h3c_magic
-          - cmcc_pz-l8
-      device_profile:
-        description: "Target DEVICE profile passed to scripts/setup.sh"
-        required: true
-        default: "h3c_magic-rc3000-v1"
-        type: string
       openwrt_ref:
-        description: "OpenWrt git tag or commit matching the target firmware"
+        description: "OpenWrt tag or branch"
         required: true
         default: "v25.12.7"
         type: string
-      extra_packages:
-        description: "Space-separated packages to build as modules (=m)"
+      config_profile:
+        description: "Seed profile name"
         required: true
+        default: "cmcc_pz-l8"
+        type: string
+      packages:
+        description: "Space-separated packages to compile (leave blank for release-only re-index)"
+        required: false
         default: "kmod-batman-adv batctl-default"
         type: string
-      publish_release:
-        description: "Publish .apk files and packages.adb as a GitHub Release"
+      source_release_tag:
+        description: "Optional existing release tag (or 'latest') to pull pre-built .apk assets from"
+        required: false
+        default: ""
+        type: string
+      include_fullcone:
+        description: "Apply fullcone patches before compiling"
+        required: true
+        default: true
+        type: boolean
+      make_release:
+        description: "Publish a GitHub Release with signed .apk files and index"
         required: true
         default: true
         type: boolean
       publish_pages:
-        description: "Publish build-<timestamp>/ feed to gh-pages (keeps 4 newest)"
+        description: "Deploy feed to gh-pages (keeps 4 newest builds)"
         required: true
         default: true
         type: boolean
@@ -45,182 +47,219 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  ship-apk:
+  build-and-ship-apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 180
 
     steps:
-      - name: Maximize runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo apt-get clean
-          df -h
-
-      - name: Install OpenWrt build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev python3-setuptools python3-dev \
-            rsync swig unzip zlib1g-dev file wget curl jq zstd
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           path: repo
 
-      - name: Clone OpenWrt source tree
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3-setuptools python3-dev \
+            rsync swig unzip zlib1g-dev file wget curl openssl jq zstd
+
+      - name: Clone OpenWrt tree
         run: |
           git clone --depth 1 --branch "${{ inputs.openwrt_ref }}" \
-            https://github.com/treboraze/openwrt-ipq50xx-QSDK-NSS
+            https://github.com openwrt
 
-      - name: Apply repository setup and package selection
+      - name: Apply repository setup script
         env:
-          CONFIG_PROFILE: ${{ inputs.config_profile }}
-          DEVICE_PROFILE: ${{ inputs.device_profile }}
-          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          CONFIG: ${{ inputs.config_profile }}
         run: |
-          CONFIG="${CONFIG_PROFILE}" DEVICE="${DEVICE_PROFILE}" RESEED=1 \
-            ./repo/scripts/setup.sh ./openwrt
+          chmod +x repo/scripts/setup.sh
+          RESEED=1 ./repo/scripts/setup.sh "${GITHUB_WORKSPACE}/openwrt"
 
-          cd openwrt
-          for pkg in ${EXTRA_PACKAGES}; do
-            sed -i "/^CONFIG_PACKAGE_${pkg}[= ]/d;/^# CONFIG_PACKAGE_${pkg} is not set$/d" .config
-            echo "CONFIG_PACKAGE_${pkg}=m" >> .config
+      - name: Apply fullcone NAT patches
+        if: ${{ inputs.include_fullcone }}
+        working-directory: openwrt
+        run: |
+          set -o pipefail
+          OUT="$(curl -sSL https://githubusercontent.com | bash)"
+          echo "${OUT}"
+          if echo "${OUT}" | grep -Eqi '[1-9][0-9]* skipped'; then
+            echo "::error::Fullcone patch script skipped one or more patches"
+            exit 1
+          fi
+
+      - name: Enable requested packages and check core config flags
+        working-directory: openwrt
+        run: |
+          for pkg in ${{ inputs.packages }}; do
+            scripts/config --module "PACKAGE_${pkg}" || scripts/config --enable "PACKAGE_${pkg}"
           done
           make defconfig
 
-          for sym in \
-            CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE=y \
-            CONFIG_NSS_FIRMWARE_VERSION_12_5=y \
-            CONFIG_PACKAGE_kmod-qca-nss-drv=y \
-            CONFIG_PACKAGE_nss-firmware-ipq50xx=y \
-            CONFIG_LUCI_LANG_zh_Hans=y; do
-            grep -qxF "${sym}" .config || { echo "MISS ${sym}"; exit 1; }
+          for flag in \
+            CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+            CONFIG_NSS_FIRMWARE_VERSION_12_5 \
+            CONFIG_PACKAGE_kmod-qca-nss-drv \
+            CONFIG_PACKAGE_nss-firmware-ipq50xx \
+            CONFIG_LUCI_LANG_zh_Hans; do
+            grep -q "^${flag}=y" .config || { echo "::error::Missing ${flag}"; exit 1; }
           done
 
-      - name: Download sources and build APK packages
+      - name: Prepare signing keypair
         env:
-          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
         run: |
-          cd openwrt
+          mkdir -p "${GITHUB_WORKSPACE}/keys"
+          if [ -n "${APK_PRIVATE_KEY}" ]; then
+            printf '%s\n' "${APK_PRIVATE_KEY}" > "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+            chmod 600 "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+          else
+            echo "::warning::APK_PRIVATE_KEY is unset; generating a temporary key"
+            openssl ecparam -name prime256v1 -genkey -noout \
+              -out "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+          fi
+          openssl pkey -in "${GITHUB_WORKSPACE}/keys/apk-signing.pem" -pubout \
+            -out "${GITHUB_WORKSPACE}/keys/apk-signing.pub.pem"
+
+      - name: Compile host tools, target, and requested packages
+        working-directory: openwrt
+        run: |
           make download -j"$(nproc)"
-          find dl -size -1024c -delete
-
           make tools/install -j"$(nproc)"
-          make toolchain/install -j"$(nproc)"
-          make target/compile -j"$(nproc)"
-
-          for pkg in ${EXTRA_PACKAGES}; do
-            make "package/${pkg}/compile" -j"$(nproc)" V=s
-          done
-          make package/index
-
-      - name: Stage and sign APK artifacts and packages.adb
-        id: stage
-        env:
-          CONFIG_PROFILE: ${{ inputs.config_profile }}
-          DEVICE_PROFILE: ${{ inputs.device_profile }}
-          OPENWRT_REF: ${{ inputs.openwrt_ref }}
-          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
-          SIGN_KEY_PEM: ${{ secrets.APK_SIGN_KEY }}
-        run: |
-          BUILD_ID="build-$(date -u +%Y%m%d_%H%M%S)"
-          STAGE_DIR="${GITHUB_WORKSPACE}/ship/${BUILD_ID}"
-          mkdir -p "${STAGE_DIR}"
-
-          find openwrt/bin/targets/qualcommax/ipq50xx openwrt/bin/packages \
-            -type f \( -name '*.apk' -o -name 'packages.adb' \) \
-            -exec cp -f {} "${STAGE_DIR}/" \;
-
-          APK_BIN="$(find openwrt/staging_dir/host/bin -maxdepth 2 -name apk -type f | head -n1 || true)"
-          if [ -n "${SIGN_KEY_PEM}" ] && [ -n "${APK_BIN}" ]; then
-            printf '%s\n' "${SIGN_KEY_PEM}" > "${RUNNER_TEMP}/apk-sign.pem"
-            chmod 600 "${RUNNER_TEMP}/apk-sign.pem"
-            shopt -s nullglob
-            apks=("${STAGE_DIR}"/*.apk)
-            if [ "${#apks[@]}" -gt 0 ]; then
-              "${APK_BIN}" mkndx \
-                --sign "${RUNNER_TEMP}/apk-sign.pem" \
-                --output "${STAGE_DIR}/packages.adb" \
-                "${apks[@]}"
-            fi
-            rm -f "${RUNNER_TEMP}/apk-sign.pem"
+          if [ -n "${{ inputs.packages }}" ]; then
+            make toolchain/install -j"$(nproc)"
+            make target/compile -j"$(nproc)"
+            for pkg in ${{ inputs.packages }}; do
+              make "package/${pkg}/compile" -j"$(nproc)" V=s
+            done
           fi
 
-          cat > "${STAGE_DIR}/build-info.txt" <<EOF
-          build_id=${BUILD_ID}
-          project_commit=$(git -C repo rev-parse --short HEAD)
-          openwrt_ref=${OPENWRT_REF}
-          openwrt_commit=$(git -C openwrt rev-parse --short=10 HEAD)
-          config_profile=${CONFIG_PROFILE}
-          device_profile=${DEVICE_PROFILE}
-          extra_packages=${EXTRA_PACKAGES}
-          EOF
+      - name: Pull pre-built .apk assets from existing GitHub Release
+        id: release_pull
+        if: ${{ inputs.source_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RELEASE_TAG: ${{ inputs.source_release_tag }}
+        run: |
+          RELEASE_DIR="${GITHUB_WORKSPACE}/release-apks"
+          mkdir -p "${RELEASE_DIR}"
+
+          TAG_ARGS=("${SOURCE_RELEASE_TAG}")
+          if [ "${SOURCE_RELEASE_TAG}" = "latest" ]; then
+            TAG_ARGS=()
+          fi
+
+          gh release download "${TAG_ARGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern '*.apk' \
+            --dir "${RELEASE_DIR}" \
+            --clobber
+
+          echo "release_dir=${RELEASE_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Stage, sign, and index .apk files into packages.adb
+        id: stage
+        env:
+          RELEASE_DIR: ${{ steps.release_pull.outputs.release_dir }}
+        run: |
+          BUILD_ID="build-$(date -u +%Y%m%d-%H%M%S)"
+          STAGE_DIR="${GITHUB_WORKSPACE}/dist/${BUILD_ID}"
+          mkdir -p "${STAGE_DIR}"
+
+          APK_BIN="$(find "${GITHUB_WORKSPACE}/openwrt/staging_dir" -type f -name apk -executable | head -n 1)"
+          if [ -z "${APK_BIN}" ]; then
+            echo "::error::Host apk binary not found"
+            exit 1
+          fi
+
+          if [ -n "${RELEASE_DIR}" ] && [ -d "${RELEASE_DIR}" ]; then
+            mapfile -t REL_APKS < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -name '*.apk' | sort -u)
+            for rel_apk in "${REL_APKS[@]}"; do
+              cp -f "${rel_apk}" "${STAGE_DIR}/$(basename "${rel_apk}")"
+            done
+            echo "Staged ${#REL_APKS[@]} pre-built .apk file(s) from release"
+          fi
+
+          mapfile -t BUILT_APKS < <(find "${GITHUB_WORKSPACE}/openwrt/bin/targets/qualcommax/ipq50xx" \
+            "${GITHUB_WORKSPACE}/openwrt/bin/packages" -type f -name '*.apk' 2>/dev/null | sort -u)
+          for built_apk in "${BUILT_APKS[@]}"; do
+            cp -f "${built_apk}" "${STAGE_DIR}/$(basename "${built_apk}")"
+          done
+
+          mapfile -t STAGED_APKS < <(find "${STAGE_DIR}" -maxdepth 1 -type f -name '*.apk' | sort -u)
+          if [ "${#STAGED_APKS[@]}" -eq 0 ]; then
+            echo "::error::No .apk files found to sign or index"
+            exit 1
+          fi
+
+          for pkg_file in "${STAGED_APKS[@]}"; do
+            "${APK_BIN}" adbsign \
+              --sign "${GITHUB_WORKSPACE}/keys/apk-signing.pem" \
+              "${pkg_file}"
+          done
 
           (
             cd "${STAGE_DIR}"
-            sha256sum ./*.apk packages.adb build-info.txt 2>/dev/null > SHA256SUMS || true
+            "${APK_BIN}" mkndx \
+              --sign "${GITHUB_WORKSPACE}/keys/apk-signing.pem" \
+              --output packages.adb \
+              *.apk
+            cp -f "${GITHUB_WORKSPACE}/keys/apk-signing.pub.pem" ./apk-signing.pub.pem
+            sha256sum *.apk packages.adb apk-signing.pub.pem > SHA256SUMS
           )
 
-          echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
-          echo "stage_dir=${STAGE_DIR}" >> "${GITHUB_OUTPUT}"
-          ls -lh "${STAGE_DIR}"
+          {
+            echo "build_id=${BUILD_ID}"
+            echo "stage_dir=${STAGE_DIR}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Upload Actions artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ steps.stage.outputs.build_id }}
+          name: apk-feed-${{ steps.stage.outputs.build_id }}
           path: ${{ steps.stage.outputs.stage_dir }}/*
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release with APK assets
-        if: ${{ inputs.publish_release }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: apk-${{ steps.stage.outputs.build_id }}
-          name: "APK packages ${{ steps.stage.outputs.build_id }}"
-          body: |
-            Compiled `.apk` packages and `packages.adb` index for `${{ inputs.device_profile }}` (`${{ inputs.openwrt_ref }}`).
-            Install individual packages with `apk add <pkg>` rather than `apk upgrade`.
-          files: ${{ steps.stage.outputs.stage_dir }}/*
+      - name: Publish GitHub Release
+        if: ${{ inputs.make_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ steps.stage.outputs.build_id }}
+          STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+        run: |
+          gh release create "apk-${BUILD_ID}" "${STAGE_DIR}"/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "APK Feed ${BUILD_ID}" \
+            --notes "Profile: ${{ inputs.config_profile }}, ref: ${{ inputs.openwrt_ref }}, built: \`${{ inputs.packages }}\`, merged release: \`${{ inputs.source_release_tag }}\`"
 
-      - name: Publish feed to gh-pages (keep 4 newest builds)
+      - name: Deploy feed to gh-pages
         if: ${{ inputs.publish_pages }}
         env:
           BUILD_ID: ${{ steps.stage.outputs.build_id }}
           STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@https://github.com/treboraze/openwrt-ipq50xx-QSDK-NSS"
+          PAGES_DIR="${GITHUB_WORKSPACE}/gh-pages"
+          REPO_URL="https://x-access-token:${{ github.token }}@https://github.com{GITHUB_REPOSITORY}.git"
+          git clone --depth 1 --branch gh-pages "${REPO_URL}" "${PAGES_DIR}" 2>/dev/null || {
+            mkdir -p "${PAGES_DIR}"
+            git -C "${PAGES_DIR}" init -b gh-pages
+            git -C "${PAGES_DIR}" remote add origin "${REPO_URL}"
+          }
 
-          mkdir -p pages-work
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git clone --depth 1 --branch gh-pages "https://x-access-token:${{ github.token }}@https://github.com{{ github.repository }}.git" pages-work
-          else
-            git -C pages-work init -b gh-pages
-            git -C pages-work remote add origin "https://x-access-token:${{ github.token }}@https://github.com{{ github.repository }}.git"
-          fi
+          rm -rf "${PAGES_DIR:?}/${BUILD_ID}"
+          cp -r "${STAGE_DIR}" "${PAGES_DIR}/${BUILD_ID}"
 
-          rm -rf "pages-work/${BUILD_ID}"
-          cp -r "${STAGE_DIR}" "pages-work/${BUILD_ID}"
-
-          # Keep only the 4 newest build-* directories
-          (
-            cd pages-work
-            ls -1d build-* 2>/dev/null | sort -r | tail -n +5 | xargs -r rm -rf
-            {
-              echo "<!doctype html><html><head><meta charset='utf-8'><title>OpenWrt IPQ50xx APK Feed</title></head><body>"
-              echo "<h1>OpenWrt IPQ50xx APK Feeds</h1><ul>"
-              for d in $(ls -1d build-* 2>/dev/null | sort -r); do
-                echo "<li><a href='${d}/packages.adb'>${d}/packages.adb</a> (<a href='${d}/build-info.txt'>build-info.txt</a>)</li>"
-              done
-              echo "</ul></body></html>"
-            } > index.html
+          mapfile -t EXPIRED < <(
+            find "${PAGES_DIR}" -maxdepth 1 -mindepth 1 -type d -name 'build-*' \
+              -printf '%f\n' | sort -r | tail -n +5
           )
+          for dir in "${EXPIRED[@]}"; do
+            rm -rf "${PAGES_DIR:?}/${dir}"
+          done
 
-          git -C pages-work add -A
-          git -C pages-work diff --cached --quiet || \
-            git -C pages-work commit -m "Publish APK feed ${BUILD_ID}"
-          git -C pages-work push -u origin gh-pages
+          {
+            echo "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            echo "<title>IPQ50xx APK Feeds</title></head><body>"
+            echo "<h1>APK Feeds (4 newest retained)</h1><ul>"
