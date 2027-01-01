@@ -72,7 +72,7 @@ jobs:
       - name: Clone OpenWrt source tree
         run: |
           git clone --depth 1 --branch "${{ inputs.openwrt_ref }}" \
-            https://github.com openwrt
+            https://github.com/treboraze/openwrt-ipq50xx-QSDK-NSS
 
       - name: Apply repository setup and package selection
         env:
@@ -193,7 +193,7 @@ jobs:
           STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
         run: |
           git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@https://github.com"
+          git config --global user.email "41898282+github-actions[bot]@https://github.com/treboraze/openwrt-ipq50xx-QSDK-NSS"
 
           mkdir -p pages-work
           if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
