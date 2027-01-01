@@ -1,4 +1,5 @@
 name: Build NSS images (PZ-L8 + H3C Magic)
+#notable applications included in these build
 
 # One tree, one build, one release: the CMCC PZ-L8 and the four H3C Magic
 # revisions share the kernel and the whole NSS stack, and only differ in DTB,
