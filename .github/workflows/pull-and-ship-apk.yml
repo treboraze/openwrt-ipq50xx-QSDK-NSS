@@ -1,0 +1,198 @@
+name: Pull and ship release APK packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Source release tag to pull *.apk from (or 'latest')"
+        required: true
+        default: "latest"
+        type: string
+      fail_if_empty:
+        description: "Fail the run if the source release has no *.apk assets"
+        required: true
+        default: true
+        type: boolean
+      make_release:
+        description: "Publish a GitHub Release with signed *.apk files and packages.adb"
+        required: true
+        default: true
+        type: boolean
+      publish_pages:
+        description: "Deploy feed to gh-pages (retains 4 newest build-* directories)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pull-ship-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pull-and-ship-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Install apk-tools and signing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apk-tools openssl ca-certificates jq
+
+      - name: Pull .apk assets from GitHub Release
+        id: pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          FAIL_IF_EMPTY: ${{ inputs.fail_if_empty }}
+        run: |
+          RAW_DIR="${GITHUB_WORKSPACE}/release-apks"
+          mkdir -p "${RAW_DIR}"
+
+          if [ "${RELEASE_TAG}" = "latest" ]; then
+            RESOLVED_TAG="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName')"
+          else
+            RESOLVED_TAG="${RELEASE_TAG}"
+          fi
+
+          gh release download "${RESOLVED_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern '*.apk' \
+            --dir "${RAW_DIR}" \
+            --clobber || true
+
+          mapfile -t APKS < <(find "${RAW_DIR}" -maxdepth 1 -type f -name '*.apk' | sort -u)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            if [ "${FAIL_IF_EMPTY}" = "true" ]; then
+              echo "::error::Release '${RESOLVED_TAG}' contains no *.apk assets (image releases only attach .bin/.fit/.ubi/.itb/.manifest)."
+              exit 1
+            fi
+            echo "::warning::Release '${RESOLVED_TAG}' contains no *.apk assets; skipping publish steps."
+          fi
+
+          {
+            echo "resolved_tag=${RESOLVED_TAG}"
+            echo "raw_dir=${RAW_DIR}"
+            echo "apk_count=${#APKS[@]}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare APK signing keypair
+        if: ${{ steps.pull.outputs.apk_count != '0' }}
+        env:
+          APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/keys"
+          if [ -n "${APK_PRIVATE_KEY}" ]; then
+            printf '%s\n' "${APK_PRIVATE_KEY}" > "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+            chmod 600 "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+          else
+            echo "::warning::APK_PRIVATE_KEY secret not set; generating ephemeral keypair"
+            openssl ecparam -name prime256v1 -genkey -noout \
+              -out "${GITHUB_WORKSPACE}/keys/apk-signing.pem"
+          fi
+          openssl pkey -in "${GITHUB_WORKSPACE}/keys/apk-signing.pem" -pubout \
+            -out "${GITHUB_WORKSPACE}/keys/apk-signing.pub.pem"
+
+      - name: Sign .apk files and build packages.adb index
+        id: stage
+        if: ${{ steps.pull.outputs.apk_count != '0' }}
+        env:
+          RAW_DIR: ${{ steps.pull.outputs.raw_dir }}
+        run: |
+          BUILD_ID="build-$(date -u +%Y%m%d-%H%M%S)"
+          STAGE_DIR="${GITHUB_WORKSPACE}/dist/${BUILD_ID}"
+          mkdir -p "${STAGE_DIR}"
+
+          for src in "${RAW_DIR}"/*.apk; do
+            dest="${STAGE_DIR}/$(basename "${src}")"
+            cp -f "${src}" "${dest}"
+            apk adbsign \
+              --sign "${GITHUB_WORKSPACE}/keys/apk-signing.pem" \
+              "${dest}"
+          done
+
+          (
+            cd "${STAGE_DIR}"
+            apk mkndx \
+              --sign "${GITHUB_WORKSPACE}/keys/apk-signing.pem" \
+              --output packages.adb \
+              *.apk
+            cp -f "${GITHUB_WORKSPACE}/keys/apk-signing.pub.pem" ./apk-signing.pub.pem
+            sha256sum *.apk packages.adb apk-signing.pub.pem > SHA256SUMS
+          )
+
+          {
+            echo "build_id=${BUILD_ID}"
+            echo "stage_dir=${STAGE_DIR}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Actions artifact
+        if: ${{ steps.pull.outputs.apk_count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-feed-${{ steps.stage.outputs.build_id }}
+          path: ${{ steps.stage.outputs.stage_dir }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ steps.pull.outputs.apk_count != '0' && inputs.make_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ steps.stage.outputs.build_id }}
+          STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+          RESOLVED_TAG: ${{ steps.pull.outputs.resolved_tag }}
+          APK_COUNT: ${{ steps.pull.outputs.apk_count }}
+        run: |
+          gh release create "apk-${BUILD_ID}" "${STAGE_DIR}"/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "APK Feed ${BUILD_ID}" \
+            --notes "Signed and indexed ${APK_COUNT} .apk asset(s) pulled from release \`${RESOLVED_TAG}\`."
+
+      - name: Deploy feed to gh-pages (retain 4 newest build-* directories)
+        if: ${{ steps.pull.outputs.apk_count != '0' && inputs.publish_pages }}
+        env:
+          BUILD_ID: ${{ steps.stage.outputs.build_id }}
+          STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+        run: |
+          PAGES_DIR="${GITHUB_WORKSPACE}/gh-pages"
+          REPO_URL="https://x-access-token:${{ github.token }}@https://github.com{GITHUB_REPOSITORY}.git"
+          git clone --depth 1 --branch gh-pages "${REPO_URL}" "${PAGES_DIR}" 2>/dev/null || {
+            mkdir -p "${PAGES_DIR}"
+            git -C "${PAGES_DIR}" init -b gh-pages
+            git -C "${PAGES_DIR}" remote add origin "${REPO_URL}"
+          }
+
+          rm -rf "${PAGES_DIR:?}/${BUILD_ID}"
+          cp -r "${STAGE_DIR}" "${PAGES_DIR}/${BUILD_ID}"
+
+          mapfile -t EXPIRED < <(
+            find "${PAGES_DIR}" -maxdepth 1 -mindepth 1 -type d -name 'build-*' \
+              -printf '%f\n' | sort -r | tail -n +5
+          )
+          for dir in "${EXPIRED[@]}"; do
+            rm -rf "${PAGES_DIR:?}/${dir}"
+          done
+
+          {
+            echo "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            echo "<title>openwrt-ipq50xx-QSDK-NSS APK Feeds</title></head><body>"
+            echo "<h1>APK Feeds (4 newest retained)</h1><ul>"
+            for dir in $(find "${PAGES_DIR}" -maxdepth 1 -mindepth 1 -type d -name 'build-*' -printf '%f\n' | sort -r); do
+              echo "<li><strong>${dir}</strong>: <a href=\"${dir}/packages.adb\">packages.adb</a> | <a href=\"${dir}/apk-signing.pub.pem\">apk-signing.pub.pem</a> | <a href=\"${dir}/SHA256SUMS\">SHA256SUMS</a></li>"
+            done
+            echo "</ul></body></html>"
+          } > "${PAGES_DIR}/index.html"
+
+          touch "${PAGES_DIR}/.nojekyll"
+          git -C "${PAGES_DIR}" config user.name "github-actions[bot]"
+          git -C "${PAGES_DIR}" config user.email "41898282+github-actions[bot]@https://github.com"
+          git -C "${PAGES_DIR}" add -A
+          if ! git -C "${PAGES_DIR}" diff --cached --quiet; then
+            git -C "${PAGES_DIR}" commit -m "Publish ${BUILD_ID}"
+            git -C "${PAGES_DIR}" push -u origin gh-pages
+          fi
